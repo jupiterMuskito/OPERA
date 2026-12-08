@@ -14,8 +14,9 @@ from . import storage
 ITERS = 200_000
 MAX_TRIES = 5
 LOCK_MINUTES = 15
-SUPPORTED_ROLES = ("Super Admin", "BU Admin", "Manager", "Operator", "Patroller", "Viewer")
-SINGLE_BU_ROLES = {"Manager", "Operator", "Patroller"}
+SUPPORTED_ROLES = ("Super Admin", "BU Admin", "Manager", "Operator", "Patroller", "Risk Assessor", "Viewer")
+SINGLE_BU_ROLES = {"Manager", "Operator", "Patroller", "Risk Assessor"}
+RISK_ASSESSMENT_PAGE = "Job Risk Assessment"
 
 ROLE_ALIASES = {
     "super admin": "Super Admin",
@@ -30,6 +31,8 @@ ROLE_ALIASES = {
     "manager": "Manager",
     "operator": "Operator",
     "patroller": "Patroller",
+    "risk assessor": "Risk Assessor",
+    "riskassessor": "Risk Assessor",
     "viewer": "Viewer",
 }
 
@@ -43,6 +46,7 @@ _OPERATOR_GRANTS = _PATROLLER_GRANTS | {
 }
 _MANAGER_GRANTS = _OPERATOR_GRANTS | {"configure"}
 _BU_ADMIN_GRANTS = _MANAGER_GRANTS
+_RISK_ASSESSOR_GRANTS = frozenset({"risk", "export"})
 _SUPER_ADMIN_ONLY = frozenset({"users", "manage_business_units", "all_bu"})
 ROLE_GRANTS = {
     "Viewer": _VIEWER_GRANTS,
@@ -50,6 +54,7 @@ ROLE_GRANTS = {
     "Operator": _OPERATOR_GRANTS,
     "Manager": _MANAGER_GRANTS,
     "BU Admin": _BU_ADMIN_GRANTS,
+    "Risk Assessor": _RISK_ASSESSOR_GRANTS,
 }
 ROLE_GRANTS["Super Admin"] = frozenset().union(*ROLE_GRANTS.values(), _SUPER_ADMIN_ONLY)
 
@@ -75,6 +80,8 @@ class User:
     role: str
     business_units: tuple[str, ...]
     must_change_password: bool = False
+    department: str = ""
+    start_page: str = ""
 
     def __post_init__(self) -> None:
         role = canonical_role(self.role)
@@ -83,6 +90,11 @@ class User:
             business_units = business_units[:1]
         object.__setattr__(self, "role", role)
         object.__setattr__(self, "business_units", business_units)
+        object.__setattr__(self, "department", str(self.department or "").strip())
+        start_page = str(self.start_page or "").strip()
+        if role == "Risk Assessor" and not start_page:
+            start_page = RISK_ASSESSMENT_PAGE
+        object.__setattr__(self, "start_page", start_page)
 
 
 def hash_password(password: str, salt: str | None = None, iterations: int = ITERS) -> str:
@@ -144,8 +156,15 @@ def authenticate(username: str, password: str, secret_users: Mapping[str, Any] |
     display_name = str(rec.get("display_name") or rec.get("name") or username)
     if display_name == "OPERA Super Admin":
         display_name = "OPERA-X Super Admin"
-    return User(username, display_name, canonical_role(rec.get("role")), bus,
-                str(rec.get("must_change_password", "false")).lower() == "true"), ""
+    return User(
+        username=username,
+        display_name=display_name,
+        role=canonical_role(rec.get("role")),
+        business_units=bus,
+        must_change_password=str(rec.get("must_change_password", "false")).lower() == "true",
+        department=str(rec.get("department", "")).strip(),
+        start_page=str(rec.get("start_page", "")).strip(),
+    ), ""
 
 
 def allowed(user: User, capability: str) -> bool:
@@ -161,15 +180,35 @@ def can_access_bu(user: User, bu: str) -> bool:
     return allowed(user, "all_bu") or "*" in user.business_units or bu in user.business_units
 
 
+def is_risk_assessor(user: User) -> bool:
+    return canonical_role(user.role) == "Risk Assessor"
+
+
+def default_business_unit(user: User) -> str | None:
+    """Return the fixed BU for a direct-landing account, otherwise no override."""
+    return user.business_units[0] if is_risk_assessor(user) and len(user.business_units) == 1 else None
+
+
+def default_page(user: User) -> str:
+    return user.start_page or (RISK_ASSESSMENT_PAGE if is_risk_assessor(user) else "")
+
+
+def can_access_page(user: User, page: str) -> bool:
+    """Keep navigation visible while enforcing the Risk Assessor page boundary."""
+    return page == RISK_ASSESSMENT_PAGE if is_risk_assessor(user) else True
+
+
 def user_from_record(record: Mapping[str, Any]) -> User:
     username = str(record.get("username", "")).strip().lower()
     business_units = tuple(item.strip() for item in str(record.get("business_units", "")).split(";") if item.strip())
     return User(
-        username,
-        str(record.get("display_name") or username),
-        canonical_role(record.get("role")),
-        business_units,
-        str(record.get("must_change_password", "false")).lower() == "true",
+        username=username,
+        display_name=str(record.get("display_name") or username),
+        role=canonical_role(record.get("role")),
+        business_units=business_units,
+        must_change_password=str(record.get("must_change_password", "false")).lower() == "true",
+        department=str(record.get("department", "")).strip(),
+        start_page=str(record.get("start_page", "")).strip(),
     )
 
 
@@ -193,7 +232,15 @@ def get_user(username: str) -> User | None:
     return user_from_record(hit.iloc[0].to_dict())
 
 
-def create_user(username: str, display_name: str, role: str, business_units: list[str], password: str) -> User:
+def create_user(
+    username: str,
+    display_name: str,
+    role: str,
+    business_units: list[str],
+    password: str,
+    department: str = "",
+    start_page: str = "",
+) -> User:
     username = username.strip().lower()
     if not username or len(password) < 12:
         raise ValueError("Username and a 12-character temporary password are required.")
@@ -204,6 +251,11 @@ def create_user(username: str, display_name: str, role: str, business_units: lis
         raise ValueError("Choose at least one business unit.")
     if role in SINGLE_BU_ROLES and len(business_units) != 1:
         raise ValueError(f"{role} accounts must be assigned to exactly one business unit.")
+    department = department.strip()
+    if role == "Risk Assessor" and not department:
+        raise ValueError("Risk Assessor accounts require a department.")
+    if role == "Risk Assessor":
+        start_page = RISK_ASSESSMENT_PAGE
     path = storage.DATA_ROOT / "shared" / "users.csv"
     users = storage.read_csv(path)
     if not users.empty and username in set(users["username"].str.lower()):
@@ -216,6 +268,8 @@ def create_user(username: str, display_name: str, role: str, business_units: lis
         "business_units": "*" if role == "Super Admin" else ";".join(business_units),
         "active": "true",
         "must_change_password": "true",
+        "department": department,
+        "start_page": start_page.strip(),
         "failed_attempts": "0",
         "lock_until": "",
     }
@@ -223,7 +277,15 @@ def create_user(username: str, display_name: str, role: str, business_units: lis
     return user_from_record(row)
 
 
-def update_user_access(username: str, display_name: str, role: str, business_units: list[str], active: bool) -> User:
+def update_user_access(
+    username: str,
+    display_name: str,
+    role: str,
+    business_units: list[str],
+    active: bool,
+    department: str | None = None,
+    start_page: str | None = None,
+) -> User:
     path = storage.DATA_ROOT / "shared" / "users.csv"
     users = storage.read_csv(path)
     hit = users["username"].str.lower() == username.strip().lower()
@@ -236,11 +298,20 @@ def update_user_access(username: str, display_name: str, role: str, business_uni
         raise ValueError("Choose at least one business unit.")
     if role in SINGLE_BU_ROLES and len(business_units) != 1:
         raise ValueError(f"{role} accounts must be assigned to exactly one business unit.")
-    users.loc[hit, ["display_name", "role", "business_units", "active"]] = [
+    existing = users.loc[hit].iloc[0]
+    department = str(existing.get("department", "")) if department is None else department.strip()
+    start_page = str(existing.get("start_page", "")) if start_page is None else start_page.strip()
+    if role == "Risk Assessor":
+        if not department:
+            raise ValueError("Risk Assessor accounts require a department.")
+        start_page = RISK_ASSESSMENT_PAGE
+    users.loc[hit, ["display_name", "role", "business_units", "active", "department", "start_page"]] = [
         display_name.strip() or username,
         role,
         "*" if role == "Super Admin" else ";".join(business_units),
         str(bool(active)).lower(),
+        department,
+        start_page,
     ]
     storage.atomic_write_csv(path, users)
     return user_from_record(users.loc[hit].iloc[0].to_dict())

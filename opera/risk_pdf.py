@@ -149,6 +149,39 @@ def _kv(rows, W, kw=42):
     return t
 
 
+def _authorization_table(assessed_by: str, reviewed_by: str, width: float) -> Table:
+    """Build two authorization columns on one shared row grid.
+
+    A single five-column table prevents a wrapped right-hand label from moving
+    its value, signature line, or caption below the corresponding left-hand
+    elements.
+    """
+    gap = 6 * mm
+    half = (width - gap) / 2
+    label_width = 42 * mm
+    value_width = half - label_width
+    table = Table(
+        [
+            [P("Assessed By", "k"), P(assessed_by or "-", "v"), "", P("Reviewed / Approved By", "k"), P(reviewed_by or "-", "v")],
+            ["", "", "", "", ""],
+            [P("Signature / Date", "sig"), "", "", P("Signature / Date", "sig"), ""],
+        ],
+        colWidths=[label_width, value_width, gap, label_width, value_width],
+        rowHeights=[10 * mm, 10 * mm, 5 * mm],
+    )
+    table.setStyle(TableStyle([
+        ("SPAN", (0, 2), (1, 2)), ("SPAN", (3, 2), (4, 2)),
+        ("VALIGN", (0, 0), (-1, 0), "TOP"),
+        ("LINEBELOW", (0, 1), (1, 1), 0.6, INK_DIM),
+        ("LINEBELOW", (3, 1), (4, 1), 0.6, INK_DIM),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    return table
+
+
 def build_pdf(a: dict) -> bytes:
     buf = io.BytesIO()
     W = A4[0] - 28 * mm
@@ -183,11 +216,7 @@ def build_pdf(a: dict) -> bytes:
     erp.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), BLUE_LIGHT), ("LINEBEFORE", (0, 0), (0, -1), 3.5, RED),
                              ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6), ("LEFTPADDING", (0, 0), (-1, -1), 8)]))
     story += [erp, Spacer(1, 8)]
-    half = W / 2 - 3 * mm
-    sig = lambda k, v: [Table([[P(k, "k"), P(v or "-", "v")]], colWidths=[36 * mm, half - 36 * mm]), Spacer(1, 16),
-                        Table([[P("Signature / Date", "sig")]], colWidths=[half], style=[("LINEABOVE", (0, 0), (-1, 0), 0.6, INK_DIM)])]
-    auth = Table([[sig("Assessed By", a["assessed_by"]), sig("Reviewed / Approved By", a["reviewed_by"])]], colWidths=[W / 2, W / 2])
-    auth.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    auth = _authorization_table(a["assessed_by"], a["reviewed_by"], W)
     story += [KeepTogether([_bar("Authorization", W), Spacer(1, 4), auth]), Spacer(1, 8),
               P(f"Generated {a['generated']} · Engine v{ENGINE_VERSION} · Register {a.get('register_source', '')} · fingerprint {a['fingerprint']} · "
                 f"Every hazard is quoted verbatim from the {a['bu']} register (row ID shown).", "src")]
