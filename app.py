@@ -227,7 +227,7 @@ def password_change_gate(user: auth.User) -> None:
     if not user.must_change_password:
         return
     st.title("Password Change Required")
-    st.caption("Replace the seeded Super Admin password before OPERA-X opens.")
+    st.caption("Replace the temporary password before OPERA-X opens.")
     with st.form("force_password"):
         old = st.text_input("Current Password", type="password")
         new = st.text_input("New Password", type="password")
@@ -271,7 +271,9 @@ def top_navigation(user: auth.User, bu: str) -> str:
     bus = config.business_units()
     name = bus.loc[bus["id"] == bu, "name"].iloc[0] if (bus["id"] == bu).any() else bu
     unread = storage.unread_notifications(bu, user.username)
-    available = [page for page in PAGES if page != "Admin / Super Admin" or auth.allowed(user, "configure")]
+    available = PAGES if auth.is_risk_assessor(user) else [
+        page for page in PAGES if page != "Admin / Super Admin" or auth.allowed(user, "configure")
+    ]
     requested = st.session_state.pop("requested_page", None)
     if requested in available:
         st.session_state.top_navigation = requested
@@ -331,7 +333,9 @@ def top_navigation(user: auth.User, bu: str) -> str:
                         f'<div class="account-menu-divider"></div></div>',
                         unsafe_allow_html=True,
                     )
-                    if st.button("Change Business Unit", key="user_change_bu", width="stretch", icon=":material/swap_horiz:"):
+                    if auth.default_business_unit(user):
+                        st.caption("Business unit access is fixed for this account.")
+                    elif st.button("Change Business Unit", key="user_change_bu", width="stretch", icon=":material/swap_horiz:"):
                         st.session_state.pop("bu", None)
                         st.rerun()
                     if st.button("Help", key="user_help", width="stretch", icon=":material/help:"):
@@ -1335,7 +1339,8 @@ def _risk_form_signature(values: dict[str, Any]) -> tuple[Any, ...]:
     return (
         values.get("mode", ""), values.get("description", ""), tuple(values.get("tags", [])),
         values.get("location", ""), values.get("equipment_type", ""), values.get("equipment", ""),
-        values.get("motion", ""), values.get("status", ""),
+        values.get("motion", ""), values.get("status", ""), values.get("assessed_by", ""),
+        values.get("department", ""),
     )
 
 
@@ -1346,6 +1351,18 @@ def _audit_risk_pdf_download(bu: str, username: str, serial: str, included: int,
         "job_risk_assessment_exported",
         {"serial": serial, "format": "PDF", "hazards_included": included, "hazards_excluded": excluded},
     )
+
+
+def risk_assessment_register(bu: str, department: str = "All") -> pd.DataFrame:
+    """Load the live assessment log with a backward-compatible department column."""
+    frame = storage.read_csv(storage.bu_dir(bu) / "risk_assessments.csv")
+    if "department" not in frame:
+        frame["department"] = ""
+    if "account" not in frame:
+        frame["account"] = ""
+    if department and department != "All":
+        frame = frame[frame["department"].astype(str).str.casefold() == department.casefold()]
+    return frame.reset_index(drop=True)
 
 
 def page_risk(bu: str, user: auth.User) -> None:
@@ -1364,7 +1381,7 @@ def page_risk(bu: str, user: auth.User) -> None:
         for key in [
             "risk_mode", "risk_description", "risk_tags", "risk_location", "risk_equipment_type",
             "risk_equipment", "risk_motion", "risk_status", "risk_hazards", "risk_context",
-            "risk_serial", "risk_generated_signature",
+            "risk_assessed_by", "risk_serial", "risk_generated_signature",
         ]:
             st.session_state.pop(key, None)
         st.session_state.risk_form_scope = scope
@@ -1378,6 +1395,7 @@ def page_risk(bu: str, user: auth.User) -> None:
         "risk_equipment": "",
         "risk_motion": register.motions[0],
         "risk_status": register.statuses[0],
+        "risk_assessed_by": "",
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -1450,6 +1468,14 @@ def page_risk(bu: str, user: auth.User) -> None:
         third, fourth = st.columns(2)
         motion = third.selectbox("Equipment Motion", register.motions, key="risk_motion")
         status = fourth.selectbox("Equipment Status", register.statuses, key="risk_status")
+        assessed_by = st.text_input(
+            "Assessed By *",
+            key="risk_assessed_by",
+            placeholder="Enter assessor's full name / staff ID",
+            help="Required. This field intentionally starts empty for every new assessment.",
+        )
+        if user.department:
+            st.caption(f"Department tag: {user.department}")
 
         form_values = {
             "mode": st.session_state.risk_mode,
@@ -1460,12 +1486,15 @@ def page_risk(bu: str, user: auth.User) -> None:
             "equipment": equipment,
             "motion": motion,
             "status": status,
+            "assessed_by": assessed_by.strip(),
+            "department": user.department,
         }
         if st.button("Generate Job Risk Assessment", type="primary", width="stretch"):
             missing = [
                 label for label, value in (
                     ("Job Type / Activities", form_values["tags"]), ("Location", location),
                     ("Equipment Type", form_values["equipment_type"]), ("Equipment", equipment),
+                    ("Assessed By", form_values["assessed_by"]),
                 ) if not value
             ]
             if missing:
@@ -1480,9 +1509,31 @@ def page_risk(bu: str, user: auth.User) -> None:
                 st.session_state.risk_generated_signature = _risk_form_signature(form_values)
                 storage.append_rows(
                     storage.bu_dir(bu) / "risk_assessments.csv",
-                    [{"serial": serial, "timestamp": storage.utcnow(), "preset": form_values["mode"], "job_type": ";".join(form_values["tags"]), "location": location, "equipment": equipment, "hazard_count": len(hazards), "assessed_by": user.username}],
+                    [{
+                        "serial": serial, "timestamp": storage.utcnow(), "preset": form_values["mode"],
+                        "job_type": ";".join(form_values["tags"]), "location": location,
+                        "equipment": equipment, "hazard_count": len(hazards),
+                        "assessed_by": form_values["assessed_by"], "department": user.department,
+                        "account": user.username,
+                    }],
                 )
-                storage.audit(bu, user.username, "job_risk_assessment_generated", {"mode": form_values["mode"], "hazards": len(hazards), "serial": serial})
+                storage.audit(
+                    bu, user.username, "job_risk_assessment_generated",
+                    {"mode": form_values["mode"], "hazards": len(hazards), "serial": serial,
+                     "assessed_by": form_values["assessed_by"], "department": user.department},
+                )
+
+    with st.expander("Risk Assessment Register", expanded=False):
+        full_register = risk_assessment_register(bu)
+        departments = sorted({item for item in full_register["department"].astype(str) if item})
+        options = ["All"] + departments
+        default_department = user.department if user.department in departments else "All"
+        selected_department = st.selectbox(
+            "Filter by Department", options, index=options.index(default_department), key="risk_department_filter",
+        )
+        register_view = risk_assessment_register(bu, selected_department)
+        st.caption(f"{len(register_view):,} assessment(s)")
+        safe_dataframe(register_view, width="stretch", hide_index=True)
 
     hazards = st.session_state.get("risk_hazards", [])
     context = st.session_state.get("risk_context", {})
@@ -1519,6 +1570,7 @@ def page_risk(bu: str, user: auth.User) -> None:
                 ("Location", context.get("location")), ("Equipment Type", context.get("equipment_type")),
                 ("Equipment", context.get("equipment")),
                 ("Motion / Status", f"{context.get('motion')} / {context.get('status')}"),
+                ("Department", context.get("department") or "-"),
             ],
             "hazards": hazards, "excluded": set(excluded), "categories": register.categories,
             "erp": [
@@ -1526,7 +1578,7 @@ def page_risk(bu: str, user: auth.User) -> None:
                 "Notify the control room and emergency response team.",
                 "Provide first aid only when trained and safe.",
             ],
-            "assessed_by": user.display_name, "reviewed_by": "", "generated": context.get("generated", ""),
+            "assessed_by": context.get("assessed_by", ""), "reviewed_by": "", "generated": context.get("generated", ""),
         }
         pdf = build_pdf(payload)
         st.download_button(
@@ -1690,13 +1742,14 @@ def add_user_form(current: auth.User) -> None:
             config.business_units()["id"].tolist(),
             max_selections=1 if role in auth.SINGLE_BU_ROLES else None,
             disabled=role == "Super Admin",
-            help="Managers, Operators and Patrollers are deliberately limited to one business unit. Existing BU Admin, Viewer and Super Admin profiles remain available.",
+            help="Managers, Operators, Patrollers and Risk Assessors are limited to one business unit.",
         )
+        department = st.text_input("Department (required for Risk Assessor accounts)")
         password = st.text_input("Temporary Password", type="password")
         submit = st.form_submit_button("Create User")
     if submit:
         try:
-            auth.create_user(username, name, role, business_units, password)
+            auth.create_user(username, name, role, business_units, password, department=department)
             storage.audit("shared", current.username, "user_created", {"username": username, "role": role})
             st.success("User created. The account can sign in immediately.")
         except Exception as exc:
@@ -1721,12 +1774,13 @@ def manage_user_form(current: auth.User) -> None:
     business_units = st.multiselect(
         "Business Units", available_bus, default=assigned, disabled=role == "Super Admin",
         max_selections=1 if role in auth.SINGLE_BU_ROLES else None, key="manage_bus",
-        help="Managers, Operators and Patrollers must be assigned to exactly one business unit.",
+        help="Managers, Operators, Patrollers and Risk Assessors must be assigned to exactly one business unit.",
     )
+    department = st.text_input("Department", str(row.get("department", "")), key="manage_department")
     active = st.checkbox("Active Account", value=str(row["active"]).lower() == "true", key="manage_active")
     if st.button("Save User Access", type="primary", key="save_user_access"):
         try:
-            auth.update_user_access(username, display_name, role, business_units, active)
+            auth.update_user_access(username, display_name, role, business_units, active, department=department)
             storage.audit("shared", current.username, "user_access_changed", {"username": username, "role": role, "business_units": business_units, "active": active})
             st.success("User access updated.")
         except Exception as exc:
@@ -2387,11 +2441,18 @@ def main() -> None:
     st.session_state.user = user
     password_change_gate(user)
     if "bu" not in st.session_state:
-        choose_bu(user)
+        direct_bu = auth.default_business_unit(user)
+        if direct_bu:
+            st.session_state.bu = direct_bu
+        else:
+            choose_bu(user)
     bu = st.session_state.bu
     if not auth.can_access_bu(user, bu):
         st.session_state.pop("bu", None)
         st.rerun()
+    start_page = auth.default_page(user)
+    if start_page and "top_navigation" not in st.session_state:
+        st.session_state.top_navigation = start_page
     page = top_navigation(user, bu)
     routes = {
         "OPERA-X Home": page_home, "Plant Overview": page_plant, "Equipment Overview": page_equipment,
@@ -2400,7 +2461,10 @@ def main() -> None:
         "Job Risk Assessment": page_risk, "Lesson Bank": page_lessons,
         "Admin / Super Admin": page_admin,
     }
-    routes[page](bu, user)
+    if auth.can_access_page(user, page):
+        routes[page](bu, user)
+    else:
+        st.warning("This account is restricted to the Risk Assessment Generator for Okpella / Cement.")
     # Emitted after the route so browser tests can wait for the complete page,
     # not merely the earlier breadcrumb update during a Streamlit rerun.
     st.markdown(

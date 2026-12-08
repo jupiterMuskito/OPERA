@@ -1,0 +1,13 @@
+OPERA-X v3.14.0 code-only update
+Base: v3.13.2
+
+No existing files are deleted by this update.
+
+Apply the code-only ZIP at the Git repository root. Do not copy the package data directory to /home/ddf_john.akukuata/opera_data and do not run scripts/seed_data.py against live data.
+
+Provision the eight OkpellaRA accounts only with scripts/provision_okpella_risk_users.py and the separately delivered confidential credentials CSV.
+
+Restart the Streamlit application with:
+  bash /home/ddf_john.akukuata/OPERA/start_opera.sh
+
+The global pipeline scheduler is unchanged and does not require a restart.
