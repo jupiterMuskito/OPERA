@@ -112,6 +112,8 @@ def seed() -> None:
         {"username":"operator","display_name":"Shift Operator","password_hash":hash_password(pwd, "abcdefabcdefabcdefabcdefabcdefab"),"role":"Operator","business_units":"cement;refinery;fertilizer;nascon","active":"true","must_change_password":"false","failed_attempts":"0","lock_until":""},
         {"username":"viewer","display_name":"Read Only Viewer","password_hash":hash_password(pwd, "fedcbafedcbafedcbafedcbafedcbafe"),"role":"Viewer","business_units":"cement;refinery;fertilizer;nascon","active":"true","must_change_password":"false","failed_attempts":"0","lock_until":""},
     ]
+    for row in users:
+        row.update({"department": "", "start_page": ""})
     atomic_write_csv(DATA / "shared" / "users.csv", pd.DataFrame(users))
     cement_reg = ROOT / "registers" / "OKPELLA_Master_Workbook_v8.xlsx"
     EQUIPMENT["cement"] = cement_equipment(cement_reg)
@@ -183,7 +185,7 @@ def seed() -> None:
             "lessons.csv":["lesson_id","timestamp","event_id","unit_section","equipment","lesson_title","lesson","attachment_path","attachment_name","attachment_type","read_count","entered_by"],
             "notifications.csv":["id","timestamp","recipient","level","message","created_by","read_by"],
             "audit_log.csv":["timestamp","business_unit","user","action","details"],
-            "risk_assessments.csv":["serial","timestamp","preset","job_type","location","equipment","hazard_count","assessed_by"],
+            "risk_assessments.csv":["serial","timestamp","preset","job_type","location","equipment","hazard_count","assessed_by","department","account"],
         }.items():
             atomic_write_csv(folder/name,pd.DataFrame(columns=columns))
         if bu in FIELD_NAMES:
